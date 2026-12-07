@@ -9,6 +9,18 @@ a stable `1.0`.
 
 ## [0.1.3] - 2026-12-07
 
+### Upgrade notes
+
+- **Back up the data directory and encryption key first** if you have not
+  already. Migrations run automatically at startup, so a backup is the rollback
+  path.
+- No database schema changes since `0.1.2` and no configuration changes, so
+  existing installations upgrade in place.
+- Telemetry is off until an administrator enables it, and `DO_NOT_TRACK=1`
+  keeps it off. The QuollCall dependency raises two direct dependencies (see
+  Dependencies below); nothing else moves.
+- Docker users: `docker pull ghcr.io/dellarb/tiller-router:0.1.3`.
+
 ### Added
 
 - Opt-in pseudonymous installation telemetry through QuollCall (operated by HGO
@@ -31,15 +43,6 @@ a stable `1.0`.
   submission form for general feedback, feature requests and bug reports.
   Successful submissions show a confirmation, and closing returns to the
   current tab. Feedback works with telemetry off.
-- Dependencies: adding the QuollCall SDK (v0.1.0-rc2) raises `modernc.org/sqlite`
-  to v1.63.0 and `golang.org/x/crypto` to v0.59.0 with their transitive set.
-
-- Activity history loads captured request and response bodies when you open
-  details, including for direct and fallback requests on mobile. The management
-  Activity list API returns body-presence flags. Fetch the bodies at
-  `GET /api/admin/activity/{id}/bodies` or through CSV export.
-- Hosted Settings links to the Privacy Policy alongside the opt-in body logging
-  controls.
 
 ### Changed
 
@@ -65,13 +68,15 @@ a stable `1.0`.
 - Hosted: the Umami integration can send a `tiller_page_load` event for each
   counted page load, and page-path reporting inside the analytics frame is
   fixed. The frame loads its bootstrap inline under a hash-restricted CSP.
+- The container image now sets `TILLER_TELEMETRY_DEPLOYMENT=docker`, the
+  deployment label it reports with telemetry and feedback context.
 
 ### Fixed
 
 - Non-streaming requests served by an upstream that always streams are fully
   aggregated before a response is committed, so an empty or stream-error
-  upstream response can use ordered fallback or return a real error. Omitted `stream` flags stay on the JSON
-  path for SDK callers.
+  upstream response can use ordered fallback or return a real error. Omitted
+  `stream` flags stay on the JSON path for SDK callers.
 - A valid provider OAuth token keeps being served when an early refresh fails
   (for example a transient token-endpoint error), and refresh recovery is bound
   to the current connection and the credential the provider actually rejected.
@@ -82,6 +87,15 @@ a stable `1.0`.
 - Mobile permission groups collapse and expand correctly, and a cancelled
   passkey sign-in now says so clearly.
 
+### Dependencies
+
+- Adding the QuollCall SDK (v0.1.0-rc2) raises `modernc.org/sqlite` to v1.63.0
+  and `golang.org/x/crypto` to v0.59.0, with their transitive set
+  (`golang.org/x/sys` v0.50.0, `modernc.org/libc` v1.80.1,
+  `modernc.org/memory` v1.12.1, `github.com/mattn/go-isatty` v0.0.24,
+  `github.com/ncruces/go-strftime` v1.1.0, `github.com/dustin/go-humanize`
+  v1.1.0).
+
 ### Documentation
 
 - Guides are renamed to upper-case names and simplified:
@@ -90,6 +104,130 @@ a stable `1.0`.
   provider-terms review are removed from the tree.
 - Telemetry policy leads with plain-language privacy commitments
   (`docs/TELEMETRY.md`).
+- The README describes opt-in telemetry just below the usage section, and its
+  guide links point at the renamed files.
+
+## [0.1.2] - 2026-11-30
+
+### Upgrade notes
+
+- **Back up the data directory and encryption key first.** No database schema
+  changes since `0.1.1` and no configuration changes; existing installations
+  upgrade in place with automatic migrations.
+- Docker users: `docker pull ghcr.io/dellarb/tiller-router:0.1.2`.
+
+### Added
+
+- **Provider cards lead with quota meters.** Live quota now sits directly under
+  the card header as full-width meters: limit name and reset time on the left,
+  a large used percentage on the right, and a bar that turns amber at 75% and
+  red at 90%. Model count, API types and catalogue refresh age move to a quiet
+  footer line, so the card keeps its size. Reset copy reads "resets in 2h 17m"
+  instead of the ambiguous "2h 17m left".
+
+### Changed
+
+- **OAuth refresh failures are classified instead of retried blindly.** A
+  provider whose stored credential already needs reconnecting is skipped up
+  front with a `provider_oauth_*` failure class rather than being called again,
+  and on a direct route that now answers `503` with the same fixed class
+  instead of a generic upstream error. The virtual chain falls through to the
+  next candidate.
+- **One token exchange serves concurrent callers.** Requests that meet an
+  expired credential at the same time share a single token-endpoint call, and a
+  rotation completed by another caller can satisfy a request still holding the
+  old token, so a rejected credential no longer triggers a second exchange.
+- Provider OAuth inference recovery and refresh failures now log a fixed
+  outcome reason (`not_connected`, `reconnect_required`, `unavailable`,
+  `timeout`, `cancelled`, `superseded`, `error`) with account, provider and
+  client request IDs, and never the credential itself.
+- Provider OAuth dialog spacing is improved.
+
+### Fixed
+
+- Provider catalogue refresh recovers after a transient token failure instead
+  of leaving the provider stuck as unavailable.
+- Concurrent rotations are serialised per account and provider, and a refresh
+  superseded by another caller reports `superseded` rather than overwriting the
+  newer credential.
+
+### Security
+
+- **The analytics frame is sandboxed and source-checked.** The frame assigned
+  an untrusted query value to `script.src`, guarded only by an HTTPS check
+  (CodeQL `js/xss`, alert 15). Its CSP now carries `sandbox allow-scripts`, so
+  the document keeps an opaque origin even when opened top-level, and it serves
+  an inert page with no script element unless the source exactly matches the
+  stored script URL of an enabled integration. The console always passes the
+  stored value.
+
+## [0.1.1] - 2026-11-24
+
+### Upgrade notes
+
+- **Back up the data directory and encryption key first.** Migrations run
+  automatically at startup; a backup is the rollback path.
+- The only schema change since `0.1.0` is migration `057` (body logging). No
+  configuration changes are needed.
+
+### Added
+
+- **Opt-in capture of full request and response bodies.** Detailed logging can
+  now capture messages for successful requests as well as errors, through a
+  global default plus a per-client override (`log_all_bodies`: `inherit`,
+  `always` or `never`). Body capture is off by default in every mode; enabling
+  Activity logging on its own does not start storing bodies.
+- **Captured bodies in Activity.** Opening Activity details loads the request
+  and response bodies, including for direct and fallback requests, on desktop
+  and mobile. The management Activity list API returns body-presence flags;
+  fetch the bodies at `GET /api/admin/activity/{id}/bodies` or through CSV
+  export.
+- Hosted Settings links to the Privacy Policy alongside the opt-in body logging
+  controls.
+- Provider details are tracked in browser history (`#providers/<id>`), so Back
+  and a reload return to that provider instead of the list.
+
+### Changed
+
+- The per-IP signup budget is 20 attempts per hour (was 5). The per-email budget
+  stays at 5 per hour, which is the limit that bounds mailbox flooding and is
+  not shared between unrelated users.
+- Console login is challenged with Turnstile on every attempt when the console
+  shares the public port, and never when it is served on its own
+  `TILLER_PLATFORM_PORT` listener, where the widget is not mounted at all.
+
+### Fixed
+
+- **An omitted `stream` field now means non-streaming.** An OpenAI SDK caller
+  that left `stream` out was handed raw SSE frames whenever the target protocol
+  streams (Codex Responses always does), so SDKs returned a string instead of a
+  `ChatCompletion` and consumers reported "no choices". An omitted field now
+  takes the same path as `"stream": false`; only an explicit `true` relays
+  incrementally.
+- **Every Activity failure renders as a clickable error box.** Pre-attempt
+  failures (`model_not_found`, `protocol_unavailable`,
+  `virtual_model_unavailable`) and ordered-fallback requests used to show a bare
+  red class name with no model, status or drill-down, and a rendered attempt
+  sequence hid the request-level error. Failures now show model name, a
+  one-line summary and full details (class, provider message, bodies, status,
+  latency), consistently in the table, mobile cards and Live Activity.
+- Admin assets are served with a content-derived `ETag` and honour
+  `If-None-Match`, so a rebuilt console cannot run a stale cached bundle against
+  a newer API until a hard reload.
+- Activity CSV export buffers captured bodies one row at a time instead of for
+  the whole export.
+
+### Security
+
+- **A refused login no longer extends the lockout window.** `allowAttempt`
+  re-armed the window on every refused call, in a branch that short-circuited
+  before the expiry check, so a client that kept retrying — or a shared egress
+  address such as an office NAT or VPN — could be denied indefinitely. The
+  window is now anchored at the key's first attempt; refusals neither count nor
+  move its end.
+- **Hosted body logging stays opt-in for both scopes.** The account-wide and
+  per-client body settings both default to off, and `SECURITY.md` records what
+  capture stores, how retention applies and that CSV export includes it.
 
 ## [0.1.0] - 2026-11-20
 
@@ -868,5 +1006,8 @@ Initial public FOSS alpha release.
 - Model capabilities and streaming/tool behavior depend on the selected
   provider and model; verify them before production use.
 
-[Unreleased]: https://github.com/dellarb/tiller-router/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/dellarb/tiller-router/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/dellarb/tiller-router/compare/v0.1.2...v0.1.3
+[0.1.2]: https://github.com/dellarb/tiller-router/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/dellarb/tiller-router/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/dellarb/tiller-router/compare/v0.1.0-beta.5...v0.1.0

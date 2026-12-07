@@ -64,7 +64,7 @@ To cut a stable release:
 
 1. On a branch, move the `## [Unreleased]` entries in `CHANGELOG.md` into a new
    `## [X.Y.Z] - YYYY-MM-DD` section, including upgrade notes, and update the
-   compare links at the bottom. Merge it to `master` once CI is green.
+   compare links at the bottom, then merge it to `main` once CI is green.
 2. Tag the merged commit and push the tag:
 
        git tag -a vX.Y.Z -m "Tiller Router vX.Y.Z"
