@@ -7,6 +7,30 @@ a stable `1.0`.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-10
+
+### Upgrade notes
+
+- **Back up the data directory and encryption key first** if you have not
+  already. Migrations run automatically at startup, so a backup is the rollback
+  path.
+- No database schema changes since `0.1.3` and no configuration changes are
+  required, so existing installations upgrade in place.
+- Existing security controls and hosted-mode requirements remain unchanged.
+- Docker users: `docker pull ghcr.io/dellarb/tiller-router:0.1.4`.
+
+### Fixed
+
+- First-run setup and login now work behind HTTPS-terminating reverse proxies
+  such as Nginx Proxy Manager and Caddy without additional Tiller configuration.
+- Reduced password-manager interference with provider credentials, API keys,
+  search boxes and configuration fields.
+
+### Tests
+
+- Added regression tests for reverse-proxy authentication and password-manager
+  compatibility.
+
 ## [0.1.3] - 2026-12-07
 
 ### Upgrade notes
@@ -1006,7 +1030,8 @@ Initial public FOSS alpha release.
 - Model capabilities and streaming/tool behavior depend on the selected
   provider and model; verify them before production use.
 
-[Unreleased]: https://github.com/dellarb/tiller-router/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/dellarb/tiller-router/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/dellarb/tiller-router/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/dellarb/tiller-router/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/dellarb/tiller-router/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/dellarb/tiller-router/compare/v0.1.0...v0.1.1
