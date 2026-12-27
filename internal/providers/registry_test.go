@@ -1257,3 +1257,20 @@ func TestPagedDiscoveryRejectsUnboundedCatalogue(t *testing.T) {
 		t.Fatalf("discovery fetched %d pages before stopping, want it to stop at the cap", got)
 	}
 }
+
+// Anthropic pages its catalogue with after_id, not OpenAI's after.
+func TestPagedDiscoveryAnthropicCursor(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("after_id") == "model-a" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"model-b"}],"has_more":false,"last_id":"model-b"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"model-a"}],"has_more":true,"last_id":"model-a"}`))
+	}))
+	defer upstream.Close()
+	models, err := NewRegistry().Discover(context.Background(), Instance{Type: "anthropic", BaseURL: upstream.URL + "/v1", Credential: "secret"})
+	if err != nil || len(models) != 2 {
+		t.Fatalf("models = %v, err = %v, want both pages", models, err)
+	}
+}

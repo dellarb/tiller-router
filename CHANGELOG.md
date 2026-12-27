@@ -12,6 +12,23 @@ a stable `1.0`.
 - OAuth provider cards that are disconnected or need signing in again now show a
   red status badge and grey out the cached quota bars.
 
+### Fixed
+
+- A client disconnecting during an OAuth token refresh no longer discards the
+  provider's rotated refresh token, which could force a reconnect.
+- GitHub Copilot now asks for a reconnect when GitHub rejects its refresh token,
+  instead of retrying forever.
+- A failed key lookup no longer reports a valid client key or API token as
+  invalid, or counts toward its lockout.
+- Anthropic model discovery now reads every page of the catalogue.
+- Protocol translation now keeps string message content, parallel tool calls,
+  named tool choices, stop sequences and text-block tool results, and reports
+  truncated non-streaming responses as truncated.
+- Translated streams now report final token usage, and Activity records the
+  final count when a provider sends usage on every chunk.
+- A translated stream from a Chat provider that ends without `[DONE]` is no longer
+  reported as failed once the provider has sent its finish reason.
+
 ## [0.1.4] - 2026-12-10
 
 ### Upgrade notes

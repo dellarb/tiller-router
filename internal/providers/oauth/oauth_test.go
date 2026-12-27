@@ -711,3 +711,39 @@ func TestRefreshManagerAbandonsStuckCall(t *testing.T) {
 		})
 	}
 }
+
+// A client that disconnects during the exchange must not cost the provider its
+// rotated refresh token, nor fail other requests waiting on the same refresh.
+func TestRefreshSurvivesCallerCancellation(t *testing.T) {
+	t.Parallel()
+	db, err := dbtest.Open(context.Background(), filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := database.Now()
+	if _, err := db.SQL.Exec(`INSERT INTO namespaces(name,kind,entity_id) VALUES('oauth-provider','real','provider-1')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SQL.Exec(`INSERT INTO providers(id,name,type,base_url,enabled,protocols,created_at,updated_at) VALUES('provider-1','oauth-provider','codex-subscription','https://provider.invalid',1,'["responses"]',?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	st := newTestStore(t, db)
+	expired := time.Now().Add(-time.Minute)
+	if err := st.PutOAuthToken(context.Background(), TokenToStore(TokenRecord{ProviderID: "provider-1", AccessToken: "old", RefreshToken: "refresh", TokenType: "Bearer", ExpiresAt: &expired, AuthState: AuthConnected, CreatedAt: time.Now(), UpdatedAt: time.Now()})); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(store.New(db.SQL), time.Minute, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, _ = manager.Current(ctx, database.LocalAccountID, "provider-1", func(ctx context.Context, _ TokenRecord) (TokenResponse, error) {
+		cancel() // the provider has already rotated the token by now
+		if err := ctx.Err(); err != nil {
+			return TokenResponse{}, err
+		}
+		return TokenResponse{AccessToken: "new", RefreshToken: "rotated", ExpiresIn: 3600}, nil
+	})
+	if stored := testToken(t, st, "provider-1"); stored.AccessToken != "new" || stored.RefreshToken != "rotated" {
+		t.Fatal("rotated credentials were lost when the caller disconnected")
+	}
+}

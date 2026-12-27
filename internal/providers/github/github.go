@@ -190,6 +190,18 @@ func refreshGitHubToken(ctx context.Context, client *http.Client, current oauth.
 	if err := json.Unmarshal(body, &githubToken); err != nil {
 		return oauth.TokenResponse{}, errors.New("invalid GitHub refresh response")
 	}
+	if githubToken.AccessToken == "" {
+		// GitHub reports token errors in a 200 response.
+		var errResp struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(body, &errResp)
+		tokenErr := &oauth.TokenEndpointError{Status: status, Err: errors.New("GitHub refresh response has no access token")}
+		if errResp.Error == "bad_refresh_token" || errResp.Error == "invalid_grant" {
+			tokenErr.InvalidGrant, tokenErr.Err = true, oauth.ErrReconnectRequired
+		}
+		return oauth.TokenResponse{}, tokenErr
+	}
 	copilot, _, err := FetchCopilotToken(ctx, client, githubToken.AccessToken)
 	if err != nil {
 		// GitHub documents that using a refresh token invalidates both it and

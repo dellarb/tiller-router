@@ -90,10 +90,12 @@ type refreshCall struct {
 }
 
 // callWaitTimeout bounds how long a second caller waits on another caller's
-// in-flight token refresh before giving up on it. The refresh itself runs
-// under its caller's context, so this is deliberately several times longer
-// than a normal token round-trip: it is a leak guard, not a latency budget.
+// in-flight token refresh before giving up on it. It is longer than
+// refreshTimeout: it is a leak guard, not a latency budget.
 var callWaitTimeout = 2 * time.Minute
+
+// refreshTimeout bounds one token exchange and its local write.
+const refreshTimeout = time.Minute
 
 type Manager struct {
 	store  *store.Store
@@ -191,6 +193,12 @@ func (m *Manager) refresh(ctx context.Context, accountID, providerID string, ref
 	call := &refreshCall{done: make(chan struct{}), forced: force, started: time.Now()}
 	m.calls[key] = call
 	m.mu.Unlock()
+
+	// The exchange can consume a single-use refresh token, and other callers
+	// share its result. Once started it must not die with the request that
+	// happened to start it, or the rotated credentials are lost.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	defer cancel()
 
 	record, err := m.get(ctx, accountID, providerID)
 	loaded := err == nil

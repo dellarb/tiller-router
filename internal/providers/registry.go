@@ -1257,7 +1257,11 @@ func (r *Registry) discoverPaged(ctx context.Context, provider Instance, anthrop
 		if next == "" && payload.LastID != "" {
 			u, _ := url.Parse(endpoint)
 			q := u.Query()
-			q.Set("after", payload.LastID)
+			cursor := "after"
+			if anthropic {
+				cursor = "after_id"
+			}
+			q.Set(cursor, payload.LastID)
 			u.RawQuery = q.Encode()
 			next = u.String()
 		}

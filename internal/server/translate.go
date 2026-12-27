@@ -714,6 +714,11 @@ func requestToChat(source map[string]any, from providers.Protocol) (map[string]a
 			chat[key] = value
 		}
 	}
+	if from == providers.ProtocolMessages {
+		if stop := asSlice(source["stop_sequences"]); len(stop) > 0 {
+			chat["stop"] = stop
+		}
+	}
 	if max, ok := source["max_tokens"]; ok {
 		chat["max_tokens"] = max
 	}
@@ -796,6 +801,8 @@ func requestToChat(source map[string]any, from providers.Protocol) (map[string]a
 				chat["tool_choice"] = "auto"
 			case "any":
 				chat["tool_choice"] = "required"
+			case "none":
+				chat["tool_choice"] = "none"
 			case "tool":
 				chat["tool_choice"] = map[string]any{"type": "function", "function": map[string]any{"name": choice["name"]}}
 			}
@@ -820,7 +827,18 @@ func requestToChat(source map[string]any, from providers.Protocol) (map[string]a
 				case "message", "":
 					messages = append(messages, map[string]any{"role": item["role"], "content": responsesContentToChat(item["content"])})
 				case "function_call":
-					messages = append(messages, map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"id": item["call_id"], "type": "function", "function": map[string]any{"name": item["name"], "arguments": item["arguments"]}}}})
+					call := map[string]any{"id": item["call_id"], "type": "function", "function": map[string]any{"name": item["name"], "arguments": item["arguments"]}}
+					// Parallel calls are consecutive items in Responses but one
+					// assistant message in Chat, which requires every tool call to
+					// be answered before the next assistant message.
+					if len(messages) > 0 {
+						last, _ := messages[len(messages)-1].(map[string]any)
+						if calls := asSlice(last["tool_calls"]); len(calls) > 0 {
+							last["tool_calls"] = append(calls, call)
+							continue
+						}
+					}
+					messages = append(messages, map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{call}})
 				case "function_call_output":
 					messages = append(messages, map[string]any{"role": "tool", "tool_call_id": item["call_id"], "content": item["output"]})
 				}
@@ -835,6 +853,10 @@ func requestToChat(source map[string]any, from providers.Protocol) (map[string]a
 			chat["tools"] = converted
 		}
 		if choice, ok := source["tool_choice"]; ok {
+			// Responses names the function at the top level; Chat nests it.
+			if named, ok := choice.(map[string]any); ok && named["type"] == "function" && named["name"] != nil {
+				choice = map[string]any{"type": "function", "function": map[string]any{"name": named["name"]}}
+			}
 			chat["tool_choice"] = choice
 		}
 	}
@@ -852,6 +874,12 @@ func chatToMessagesRequest(chat map[string]any, stripped *bool) (map[string]any,
 		if v, ok := chat[key]; ok {
 			out[key] = v
 		}
+	}
+	// Chat's stop is a string or a list; Messages takes a list only.
+	if stop, ok := chat["stop"].(string); ok && stop != "" {
+		out["stop_sequences"] = []any{stop}
+	} else if stops := asSlice(chat["stop"]); len(stops) > 0 {
+		out["stop_sequences"] = stops
 	}
 	if max, ok := chat["max_tokens"]; ok {
 		out["max_tokens"] = max
@@ -1112,7 +1140,7 @@ func chatToResponsesRequest(chat map[string]any) (map[string]any, error) {
 
 			case "tool":
 				id, idOK := msg["tool_call_id"].(string)
-				content, contentOK := msg["content"].(string)
+				content, contentOK := toolResultText(msg["content"])
 				if !idOK || id == "" || !contentOK {
 					return nil, unsupportedFeature{"tool messages"}
 				}
@@ -1356,8 +1384,11 @@ func responseToChat(source map[string]any, target providers.Protocol, model stri
 			message["reasoning_content"] = reasoningText
 		}
 		message["content"] = content
-		if source["stop_reason"] == "tool_use" {
+		switch source["stop_reason"] {
+		case "tool_use":
 			finish = "tool_calls"
+		case "max_tokens":
+			finish = "length"
 		}
 		if u, ok := usage.(map[string]any); ok {
 			// Anthropic's total_tokens is the canonical sum when present;
@@ -1402,6 +1433,9 @@ func responseToChat(source map[string]any, target providers.Protocol, model stri
 			message["tool_calls"] = calls
 			finish = "tool_calls"
 		}
+		if details, ok := source["incomplete_details"].(map[string]any); ok && details["reason"] == "max_output_tokens" {
+			finish = "length"
+		}
 		if u, ok := usage.(map[string]any); ok {
 			usage = map[string]any{"prompt_tokens": u["input_tokens"], "completion_tokens": u["output_tokens"], "total_tokens": u["total_tokens"]}
 		}
@@ -1428,8 +1462,11 @@ func chatResponseToMessages(chat map[string]any, model string) map[string]any {
 		content = append([]any{map[string]any{"type": "thinking", "thinking": reasoning}}, content...)
 	}
 	stop := "end_turn"
-	if choice["finish_reason"] == "tool_calls" {
+	switch choice["finish_reason"] {
+	case "tool_calls":
 		stop = "tool_use"
+	case "length":
+		stop = "max_tokens"
 	}
 	usage := map[string]any{}
 	if u, ok := chat["usage"].(map[string]any); ok {
@@ -1487,7 +1524,12 @@ func chatResponseToResponses(chat map[string]any, model string) map[string]any {
 	if u, ok := chat["usage"].(map[string]any); ok {
 		usage = map[string]any{"input_tokens": u["prompt_tokens"], "output_tokens": u["completion_tokens"], "total_tokens": u["total_tokens"]}
 	}
-	return map[string]any{"id": chat["id"], "object": "response", "created_at": time.Now().Unix(), "status": "completed", "model": model, "output": output, "usage": usage}
+	response := map[string]any{"id": chat["id"], "object": "response", "created_at": time.Now().Unix(), "status": "completed", "model": model, "output": output, "usage": usage}
+	if choice["finish_reason"] == "length" {
+		response["status"] = "incomplete"
+		response["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
+	}
+	return response
 }
 
 func translateSSE(w http.ResponseWriter, keepalive *sseKeepaliveWriter, reader *bufio.Reader, incoming, target providers.Protocol, model string, usage *usageCapture) error {
@@ -1523,6 +1565,10 @@ func translateSSEObserved(w http.ResponseWriter, keepalive *sseKeepaliveWriter, 
 					}
 					if err := writeTranslatedEvent(keepalive, incoming, state, delta); err != nil {
 						return err
+					}
+					if delta.Kind == "finish" && target == providers.ProtocolChat {
+						// Some Chat providers end here without a [DONE] frame.
+						state.completed = true
 					}
 					if probeDeltaHasOutput(delta) {
 						obs.observe()
@@ -1830,6 +1876,32 @@ func flattenChatResponseContent(chat map[string]any) {
 	}
 }
 
+// toolResultText returns a tool result as the plain string a Responses
+// function_call_output carries. Messages clients commonly send text blocks, or
+// nothing at all. It reports false for content that is not text.
+func toolResultText(value any) (string, bool) {
+	if value == nil {
+		return "", true
+	}
+	if text, ok := value.(string); ok {
+		return text, true
+	}
+	blocks, ok := value.([]any)
+	if !ok {
+		return "", false
+	}
+	parts := make([]string, 0, len(blocks))
+	for _, raw := range blocks {
+		block, _ := raw.(map[string]any)
+		text, ok := block["text"].(string)
+		if !ok || block["type"] != "text" {
+			return "", false
+		}
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, "\n"), true
+}
+
 // messageText flattens a Chat message content value (string or content-part
 // array) into its visible text.
 func messageText(value any) string {
@@ -1873,6 +1945,8 @@ type streamState struct {
 	hasCacheReadTokens, hasCacheCreationTokens bool
 	cacheReadTokens, cacheCreationTokens       int64
 	messagesToolsWritten                       bool
+	messagesFinish                             string // stop_reason already sent
+	messagesUsagePending                       bool   // usage arrived after it
 	inputTokens                                int64
 	outputTokens                               int64
 	hasInputTokens                             bool
@@ -2212,8 +2286,10 @@ func writeTranslatedEvent(w io.Writer, incoming providers.Protocol, state *strea
 		}
 		switch delta.Kind {
 		case "usage":
-			// The finish case writes the whole usage block.
+			// The finish case writes the whole usage block. Chat upstreams send
+			// usage after the finish chunk, so writeStreamDone repeats it then.
 			state.accumulateUsage(delta.Usage)
+			state.messagesUsagePending = state.messagesFinish != ""
 			return nil
 		case "text":
 			if state.activeKind != "text" {
@@ -2280,20 +2356,8 @@ func writeTranslatedEvent(w io.Writer, incoming providers.Protocol, state *strea
 				}
 				state.messagesToolsWritten = true
 			}
-			usage := map[string]any{"input_tokens": 0, "output_tokens": 0}
-			if state.hasInputTokens {
-				usage["input_tokens"] = state.inputTokens
-			}
-			if state.hasOutputTokens {
-				usage["output_tokens"] = state.outputTokens
-			}
-			if state.hasCacheReadTokens {
-				usage["cache_read_input_tokens"] = state.cacheReadTokens
-			}
-			if state.hasCacheCreationTokens {
-				usage["cache_creation_input_tokens"] = state.cacheCreationTokens
-			}
-			writeSSE(w, "message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": normalizeAnthropicFinish(delta.Finish), "stop_sequence": nil}, "usage": usage})
+			state.messagesFinish = normalizeAnthropicFinish(delta.Finish)
+			writeMessagesDelta(w, state)
 		case "error":
 			return errors.New("upstream stream reported failure")
 		}
@@ -2307,6 +2371,9 @@ func writeTranslatedEvent(w io.Writer, incoming providers.Protocol, state *strea
 	switch delta.Kind {
 	case "error":
 		return errors.New("upstream stream reported failure")
+	case "usage":
+		// Reported on the completed event.
+		state.accumulateUsage(delta.Usage)
 	case "reasoning_state":
 		// A Responses client receives this state on the completed reasoning
 		// item rather than an incremental frame, so nothing is emitted here.
@@ -2427,6 +2494,20 @@ func (state *streamState) applyToolDelta(delta canonicalDelta) (*toolCallState, 
 	return call, nil
 }
 
+// writeMessagesDelta emits the stop reason with the usage seen so far. Messages
+// allows more than one message_delta, and its usage counts are cumulative.
+func writeMessagesDelta(w io.Writer, state *streamState) {
+	usage := map[string]any{"input_tokens": state.inputTokens, "output_tokens": state.outputTokens}
+	if state.hasCacheReadTokens {
+		usage["cache_read_input_tokens"] = state.cacheReadTokens
+	}
+	if state.hasCacheCreationTokens {
+		usage["cache_creation_input_tokens"] = state.cacheCreationTokens
+	}
+	writeSSE(w, "message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": state.messagesFinish, "stop_sequence": nil}, "usage": usage})
+	state.messagesUsagePending = false
+}
+
 func closeMessagesBlock(w io.Writer, state *streamState) {
 	if state.activeKind != "" {
 		writeSSE(w, "content_block_stop", map[string]any{"type": "content_block_stop", "index": state.activeIndex})
@@ -2461,16 +2542,17 @@ func chatUsage(value any) any {
 }
 
 // accumulateUsage folds one usage delta into the stream's running counts.
-// First non-empty value wins, so a later event that omits a field (Anthropic's
-// message_delta carries output_tokens only) never clears an earlier one.
+// Counts are cumulative, so the largest wins: some Chat upstreams report usage
+// on every chunk, and a later event that omits a field (Anthropic's
+// message_delta carries output_tokens only) must not clear an earlier one.
 func (state *streamState) accumulateUsage(value any) {
 	u, ok := value.(map[string]any)
 	if !ok {
 		return
 	}
 	set := func(key string, target *int64, seen *bool) {
-		if v, ok := coerceInt64(u[key]); ok && !*seen {
-			*target = v
+		if v, ok := coerceInt64(u[key]); ok {
+			*target = max(*target, v)
 			*seen = true
 		}
 	}
@@ -2518,6 +2600,9 @@ func writeStreamDone(w io.Writer, incoming providers.Protocol, state *streamStat
 			_ = writeTranslatedEvent(w, incoming, state, canonicalDelta{Kind: "finish", Finish: "stop"})
 		} else {
 			closeMessagesBlock(w, state)
+		}
+		if state.messagesUsagePending {
+			writeMessagesDelta(w, state)
 		}
 		writeSSE(w, "message_stop", map[string]any{"type": "message_stop"})
 		return
@@ -2823,6 +2908,10 @@ func chatContentToAnthropic(value any) []any {
 	return out
 }
 func responsesContentToChat(value any) any {
+	// Responses accepts a bare string as message content.
+	if text, ok := value.(string); ok {
+		return text
+	}
 	out := []any{}
 	for _, raw := range asSlice(value) {
 		block, _ := raw.(map[string]any)

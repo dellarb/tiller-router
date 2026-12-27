@@ -542,14 +542,15 @@ func captureStreamUsage(payload map[string]any, target providers.Protocol, usage
 	}
 }
 
-// setUsage records the first non-nil input/output token count it sees.
+// setUsage records the largest input/output token count it sees. Stream counts
+// are cumulative, and some upstreams report them on every chunk.
 func setUsage(usage *usageCapture, input, output any) {
-	if in, ok := input.(float64); ok && usage.inputTokens == nil {
+	if in, ok := input.(float64); ok && (usage.inputTokens == nil || int64(in) > *usage.inputTokens) {
 		v := int64(in)
 		usage.inputTokens = &v
 		usage.inputTokensSource = strPtr(sourceProvider)
 	}
-	if out, ok := output.(float64); ok && usage.outputTokens == nil {
+	if out, ok := output.(float64); ok && (usage.outputTokens == nil || int64(out) > *usage.outputTokens) {
 		v := int64(out)
 		usage.outputTokens = &v
 		usage.outputTokensSource = strPtr(sourceProvider)

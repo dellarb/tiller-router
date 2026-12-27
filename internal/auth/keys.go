@@ -344,6 +344,11 @@ func (a *ClientAuthenticator) AuthenticateContext(ctx context.Context, raw strin
 	var identity ClientIdentity
 	var hash string
 	row, err := a.store.ClientKeyBySelector(ctx, selector)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		// A failed lookup says nothing about the key, so it must not be
+		// reported as invalid or counted toward a lockout.
+		return ClientIdentity{}, false, false
+	}
 	identity.ID, identity.AccountID, identity.AccountStatus, identity.Name, identity.Enabled, hash = row.ID, row.AccountID, row.AccountStatus, row.Name, row.Enabled, row.SecretHash
 	if err != nil || !identity.Enabled || identity.AccountStatus != "active" || !a.hasher.Verify(secret, hash) {
 		return ClientIdentity{}, false, true
