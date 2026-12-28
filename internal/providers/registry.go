@@ -581,7 +581,7 @@ func (r *Registry) discoverCommandCode(ctx context.Context, provider Instance) (
 			} `json:"architecture"`
 		} `json:"data"`
 	}
-	if err := r.doJSON(req, &payload); err != nil {
+	if err := r.doCatalogue(req, "data", &payload); err != nil {
 		return nil, err
 	}
 	models := make([]Model, 0, len(payload.Data))
@@ -705,6 +705,9 @@ func (r *Registry) discoverCodex(ctx context.Context, provider Instance) ([]Mode
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("decode Codex model catalogue: %w", err)
+	}
+	if err := requireCatalogue(body, "models"); err != nil {
+		return nil, err
 	}
 
 	models := make([]Model, 0, len(payload.Models))
@@ -874,7 +877,7 @@ func (r *Registry) discoverCopilot(ctx context.Context, provider Instance) ([]Mo
 			SupportedEndpoints []string `json:"supported_endpoints"`
 		} `json:"data"`
 	}
-	if err := r.doJSON(req, &payload); err != nil {
+	if err := r.doCatalogue(req, "data", &payload); err != nil {
 		return nil, err
 	}
 	models := make([]Model, 0, len(payload.Data))
@@ -1212,6 +1215,9 @@ func (r *Registry) discoverPaged(ctx context.Context, provider Instance, anthrop
 		if err := json.Unmarshal(body, &payload); err != nil {
 			return nil, fmt.Errorf("decode model catalogue: %w", err)
 		}
+		if err := requireCatalogue(body, "data"); err != nil {
+			return nil, err
+		}
 		for _, item := range payload.Data {
 			modelID := item.ID
 			if modelID == "" {
@@ -1287,7 +1293,7 @@ func (r *Registry) discoverOllama(ctx context.Context, provider Instance) ([]Mod
 	var payload struct {
 		Models []struct{ Name, Model string } `json:"models"`
 	}
-	if err := r.doJSON(req, &payload); err != nil {
+	if err := r.doCatalogue(req, "models", &payload); err != nil {
 		return nil, err
 	}
 	ids := make([]string, 0, len(payload.Models))
@@ -1541,7 +1547,7 @@ func (r *Registry) discoverCloudflare(ctx context.Context, provider Instance) ([
 			MaxModelLen    int `json:"max_model_len"`
 		} `json:"result"`
 	}
-	if err := r.doJSON(req, &payload); err != nil {
+	if err := r.doCatalogue(req, "result", &payload); err != nil {
 		return nil, err
 	}
 	out := make([]Model, 0, len(payload.Result))
@@ -1561,6 +1567,37 @@ type discoveryStatusError int
 
 func (e discoveryStatusError) Error() string {
 	return fmt.Sprintf("model discovery returned HTTP %d", e)
+}
+
+var errNoCatalogue = errors.New("response has no model list")
+
+// requireCatalogue rejects a 2xx body without the model list itself, such as an
+// error object. Read as an empty catalogue it would retire every known model.
+// An empty or null list is still a valid answer.
+func requireCatalogue(body []byte, key string) error {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(body, &object); err != nil {
+		return fmt.Errorf("decode model catalogue: %w", err)
+	}
+	if _, ok := object[key]; !ok {
+		return errNoCatalogue
+	}
+	return nil
+}
+
+// doCatalogue is doJSON for a response that must carry a model list under key.
+func (r *Registry) doCatalogue(req *http.Request, key string, target any) error {
+	var body json.RawMessage
+	if err := r.doJSON(req, &body); err != nil {
+		return err
+	}
+	if err := requireCatalogue(body, key); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, target); err != nil {
+		return fmt.Errorf("decode model catalogue: %w", err)
+	}
+	return nil
 }
 
 func (r *Registry) doJSON(req *http.Request, target any) error {

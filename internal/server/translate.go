@@ -1320,6 +1320,9 @@ func translateNonstreamResponse(body []byte, incoming, target providers.Protocol
 	if err := json.Unmarshal(body, &source); err != nil {
 		return nil, err
 	}
+	if nonstreamBodyFailed(source, target) {
+		return nil, errUpstreamStreamError
+	}
 	if err := validateResponseReasoningState(source, target, incoming); err != nil {
 		return nil, err
 	}
@@ -1336,6 +1339,21 @@ func translateNonstreamResponse(body []byte, incoming, target providers.Protocol
 		return json.Marshal(chatResponseToResponses(chat, model))
 	}
 	return nil, errors.New("unknown client protocol")
+}
+
+// nonstreamBodyFailed reports whether a 2xx JSON body carries an upstream
+// failure rather than a completion. canonicalDeltas makes the same distinction
+// for streams; without it the failure becomes an empty successful reply.
+func nonstreamBodyFailed(source map[string]any, target providers.Protocol) bool {
+	switch target {
+	case providers.ProtocolChat:
+		return source["error"] != nil && len(asSlice(source["choices"])) == 0
+	case providers.ProtocolMessages:
+		return source["type"] == "error"
+	case providers.ProtocolResponses:
+		return source["status"] == "failed"
+	}
+	return false
 }
 
 func responseToChat(source map[string]any, target providers.Protocol, model string) map[string]any {
@@ -1947,6 +1965,7 @@ type streamState struct {
 	messagesToolsWritten                       bool
 	messagesFinish                             string // stop_reason already sent
 	messagesUsagePending                       bool   // usage arrived after it
+	truncated                                  bool   // the output token limit ended the reply
 	inputTokens                                int64
 	outputTokens                               int64
 	hasInputTokens                             bool
@@ -2374,6 +2393,8 @@ func writeTranslatedEvent(w io.Writer, incoming providers.Protocol, state *strea
 	case "usage":
 		// Reported on the completed event.
 		state.accumulateUsage(delta.Usage)
+	case "finish":
+		state.truncated = normalizeFinish(delta.Finish) == "length"
 	case "reasoning_state":
 		// A Responses client receives this state on the completed reasoning
 		// item rather than an incremental frame, so nothing is emitted here.
@@ -2700,7 +2721,13 @@ func writeStreamDone(w io.Writer, incoming providers.Protocol, state *streamStat
 			response["usage"] = complete
 		}
 	}
-	writeSSE(w, "response.completed", map[string]any{"type": "response.completed", "response": response})
+	terminal := "response.completed"
+	if state.truncated {
+		terminal = "response.incomplete"
+		response["status"] = "incomplete"
+		response["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
+	}
+	writeSSE(w, terminal, map[string]any{"type": terminal, "response": response})
 }
 
 const maxSSELineBytes = 1 << 20

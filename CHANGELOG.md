@@ -28,6 +28,14 @@ a stable `1.0`.
   final count when a provider sends usage on every chunk.
 - A translated stream from a Chat provider that ends without `[DONE]` is no longer
   reported as failed once the provider has sent its finish reason.
+- A provider failure sent as a successful non-streaming reply is now returned as an
+  error instead of an empty answer.
+- Streaming Responses clients now get `response.incomplete` when a translated
+  reply hits its output limit.
+- Model discovery no longer retires every model when a provider answers with an
+  error object instead of a model list.
+- An ordered-fallback route now tries its next target when a Claude subscription
+  target cannot accept the request.
 
 ## [0.1.4] - 2026-12-10
 

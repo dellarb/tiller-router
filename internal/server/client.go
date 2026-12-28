@@ -1005,6 +1005,13 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, incoming provider
 			}
 			if candidate.Provider.Type == "claude-subscription" && target == providers.ProtocolMessages {
 				attemptBody, err = normalizeClaudeRequest(attemptBody)
+				if err != nil && route.Virtual {
+					// Only this target needs the Claude shape; another may accept
+					// the request as it is.
+					translationFailureClass = "invalid_request"
+					s.recordSkippedAttempt(row, route, requestAttempt{providerModelID: candidate.ProviderModelID, provider: candidate.Provider.Name, model: candidate.UpstreamModelID, failureClass: "invalid_request", errorMessage: strPtr(err.Error()), latencyMs: time.Since(attemptStart).Milliseconds()}, i < len(candidates)-1)
+					continue
+				}
 				if err != nil {
 					row.httpStatus = 400
 					row.errorText = strPtr("invalid_request")
@@ -1706,7 +1713,7 @@ routeDone:
 			if isJSON {
 				if translateErr != nil {
 					idle.Stop()
-					class := "translation_error"
+					class := translatedStreamFailureClass(translateErr)
 					if attemptTimedOut.Load() {
 						class = "upstream_timeout"
 					}
@@ -1741,7 +1748,7 @@ routeDone:
 			row.errorText = strPtr(class)
 			row.errorMessage = strPtrIfNonEmpty(fixedUpstreamErrorMessage(class))
 			markLastAttemptFailed(row, class)
-			if streamingResponse {
+			if streamingResponse || streamKeepalive != nil {
 				writeStreamFailure(streamOut(), incoming, class, "tiller_"+row.clientRequestID, selected.RequestedModel)
 				if streamKeepalive != nil {
 					streamKeepalive.Flush()
@@ -1814,6 +1821,16 @@ routeDone:
 	// must be delivered as synthesized SSE through the single keepalive writer,
 	// never as raw JSON on the committed 200 stream.
 	if streamKeepalive != nil {
+		var source map[string]any
+		if json.Unmarshal(body, &source) == nil && nonstreamBodyFailed(source, target) {
+			class := "upstream_stream_error"
+			row.httpStatus = http.StatusBadGateway
+			row.errorText = strPtr(class)
+			row.errorMessage = strPtrIfNonEmpty(fixedUpstreamErrorMessage(class))
+			markLastAttemptFailed(row, class)
+			failAfterCommit(class)
+			return
+		}
 		writeNonstreamAsSSE(streamKeepalive, incoming, selected.RequestedModel, rewriteModelBytes(body, selected.UpstreamModelID, selected.RequestedModel))
 		streamKeepalive.Flush()
 		clearSelectedCooldown()
