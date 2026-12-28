@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -311,5 +312,58 @@ func TestForceRefreshTransitionsStateOnDeadToken(t *testing.T) {
 	record := getOAuthToken(t, db, "provider-dead")
 	if record.AuthState != oauth.AuthReconnectRequired {
 		t.Fatalf("auth_state = %q, want reconnect_required", record.AuthState)
+	}
+}
+
+// disconnectingTransport completes a token rotation just as the client that
+// triggered it goes away.
+type disconnectingTransport struct {
+	next       http.RoundTripper
+	disconnect context.CancelFunc
+}
+
+func (t disconnectingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Hostname() != "auth.openai.com" {
+		return t.next.RoundTrip(req)
+	}
+	t.disconnect()
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(500 * time.Millisecond):
+	}
+	body := `{"access_token":"second-token","refresh_token":"second-refresh","token_type":"Bearer","expires_in":3600}`
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+}
+
+func TestClientDisconnectDuringRefreshKeepsRotatedToken(t *testing.T) {
+	t.Parallel()
+	api, secret, providerID, cleanup := mockOAuthAndUpstream(t)
+	defer cleanup()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	registry := api.server.providers.Registry()
+	registry.SetHTTPClient(&http.Client{Transport: disconnectingTransport{next: http.DefaultTransport, disconnect: cancel}})
+
+	// The first inference call gets a 401, which forces the refresh.
+	req, _ := http.NewRequestWithContext(ctx, "POST", api.base+"/v1/responses", strings.NewReader(`{"model":"codex-mock/gpt-5.6-sol","input":"hello"}`))
+	req.Header.Set("Authorization", "Bearer "+secret)
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp.Body.Close()
+		t.Fatal("client was not disconnected")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		row, err := api.server.scopeFor(database.LocalAccountID).GetOAuthToken(context.Background(), providerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.RefreshToken == "second-refresh" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("rotated refresh token was lost when the client disconnected")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

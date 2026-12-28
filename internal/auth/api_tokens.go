@@ -251,6 +251,9 @@ func (a *ManagementTokenAuthenticator) AuthenticateContext(ctx context.Context, 
 
 	generation := atomic.LoadUint64(&a.seq)
 	row, err := a.store.ManagementTokenBySelector(ctx, selector)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return ManagementTokenIdentity{}, ErrAuthUnavailable
+	}
 	if err != nil || !row.Enabled || row.AccountStatus != "active" || !a.hasher.Verify(secret, row.SecretHash) {
 		return ManagementTokenIdentity{}, ErrManagementTokenInvalid
 	}

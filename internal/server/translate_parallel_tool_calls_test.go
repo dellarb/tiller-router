@@ -35,6 +35,11 @@ func responsesStreamToClient(t *testing.T, s string, incoming providers.Protocol
 					}
 				}
 				if done {
+					if incoming == providers.ProtocolMessages {
+						// Mirror translateSSE, which always flushes the final
+						// message_delta and message_stop after the last frame.
+						writeStreamDone(&out, incoming, state)
+					}
 					break
 				}
 			}

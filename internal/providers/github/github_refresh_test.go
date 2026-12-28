@@ -178,3 +178,27 @@ func TestRefreshGitHubInvalidGrantReturnsReconnectRequired(t *testing.T) {
 		t.Fatalf("expected 2 requests (copilot 401, github invalid_grant), got %d", requests)
 	}
 }
+
+// GitHub reports a dead refresh token as HTTP 200 with an error body.
+func TestRefreshGitHubErrorIn200Response(t *testing.T) {
+	t.Parallel()
+	for code, wantReconnect := range map[string]bool{"bad_refresh_token": true, "temporarily_unavailable": false} {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/login/oauth/access_token" {
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": code})
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		client := &http.Client{Transport: &routingTransport{server: upstream}, Timeout: 5 * time.Second}
+		_, err := Refresh(context.Background(), client, oauth.TokenRecord{AccessToken: "dead", RefreshToken: "dead", AuthState: oauth.AuthConnected})
+		upstream.Close()
+		if err == nil || errors.Is(err, oauth.ErrReconnectRequired) != wantReconnect {
+			t.Errorf("%s: err = %v, want reconnect required = %v", code, err, wantReconnect)
+		}
+		var persistable *oauth.PersistableRefreshError
+		if errors.As(err, &persistable) {
+			t.Errorf("%s: an empty token was offered for storage", code)
+		}
+	}
+}

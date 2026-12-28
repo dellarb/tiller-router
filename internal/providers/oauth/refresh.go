@@ -90,10 +90,19 @@ type refreshCall struct {
 }
 
 // callWaitTimeout bounds how long a second caller waits on another caller's
-// in-flight token refresh before giving up on it. The refresh itself runs
-// under its caller's context, so this is deliberately several times longer
-// than a normal token round-trip: it is a leak guard, not a latency budget.
+// in-flight token refresh before giving up on it. It is longer than
+// refreshTimeout: it is a leak guard, not a latency budget.
 var callWaitTimeout = 2 * time.Minute
+
+// refreshTimeout bounds one token exchange. It is a variable so a regression
+// test can shrink it to the boundary where a rotation lands.
+var refreshTimeout = time.Minute
+
+// refreshPersistTimeout bounds the local write after the exchange. The rotated
+// refresh token is single-use: once the provider answered, the write must
+// still finish when the exchange's own budget is spent, or the credentials
+// are lost until a reconnect. It is short because this is a local SQLite write.
+const refreshPersistTimeout = 15 * time.Second
 
 type Manager struct {
 	store  *store.Store
@@ -192,7 +201,16 @@ func (m *Manager) refresh(ctx context.Context, accountID, providerID string, ref
 	m.calls[key] = call
 	m.mu.Unlock()
 
-	record, err := m.get(ctx, accountID, providerID)
+	// The exchange can consume a single-use refresh token, and other callers
+	// share its result. Once started it must not die with the request that
+	// happened to start it, or the rotated credentials are lost. The bounded
+	// context covers the exchange only; the write below gets its own detached
+	// budget so a rotation that lands at the edge of this timeout is still
+	// persisted instead of being discarded with the dead credentials.
+	exchangeCtx, cancelExchange := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	defer cancelExchange()
+
+	record, err := m.get(exchangeCtx, accountID, providerID)
 	loaded := err == nil
 	// Freshness re-check under the flight. Current() reads the token and only
 	// then joins-or-starts a flight, so a caller descheduled in that window can
@@ -218,7 +236,7 @@ func (m *Manager) refresh(ctx context.Context, accountID, providerID string, ref
 	stage := "load"
 	if err == nil {
 		stage = "exchange"
-		response, refreshErr := refresh(ctx, record)
+		response, refreshErr := refresh(exchangeCtx, record)
 		if refreshErr != nil {
 			err = refreshErr
 			// A refresh may rotate durable credentials and then fail on a later
@@ -238,20 +256,22 @@ func (m *Manager) refresh(ctx context.Context, accountID, providerID string, ref
 	}
 
 	// Keep ownership through the local write so replacement cannot race it.
-	// The upstream refresh runs outside the lock.
+	// The upstream refresh runs outside the lock. The write has its own
+	// detached context so a spent exchange budget cannot drop a rotation.
 	var stateErr error
 	m.mu.Lock()
 	if m.calls[key] == call {
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), refreshPersistTimeout)
 		scope := m.store.For(accountID)
 		if err == nil {
 			stage = "persist"
 			record.Generation = generation
-			err = scope.PutOAuthTokenIfGeneration(ctx, TokenToStore(record), generation)
+			err = scope.PutOAuthTokenIfGeneration(persistCtx, TokenToStore(record), generation)
 		} else if rotated != nil {
 			// Best effort, since the refresh is already failing.
-			_ = scope.PutOAuthTokenIfGeneration(ctx, TokenToStore(*rotated), generation)
+			_ = scope.PutOAuthTokenIfGeneration(persistCtx, TokenToStore(*rotated), generation)
 		}
-		if loaded && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if loaded && persistCtx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			var state AuthState
 			switch {
 			case errors.Is(err, ErrReconnectRequired) && (call.forced || call.forcedWaiters > 0 || conclusiveReconnect(err)):
@@ -260,12 +280,13 @@ func (m *Manager) refresh(ctx context.Context, accountID, providerID string, ref
 				state = AuthUnavailable
 			}
 			if state != "" {
-				stateErr = scope.SetOAuthStateIfGeneration(ctx, providerID, string(state), time.Now(), generation)
+				stateErr = scope.SetOAuthStateIfGeneration(persistCtx, providerID, string(state), time.Now(), generation)
 				if stateErr == nil {
 					record.AuthState = state
 				}
 			}
 		}
+		cancelPersist()
 		delete(m.calls, key)
 	} else {
 		record, err = TokenRecord{}, errRefreshSuperseded
