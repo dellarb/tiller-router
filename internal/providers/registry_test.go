@@ -1275,15 +1275,15 @@ func TestPagedDiscoveryAnthropicCursor(t *testing.T) {
 	}
 }
 
-// An error object in a 200 response is a failed discovery. An empty or null
-// list is an empty catalogue.
+// An error object or a null list in a 200 response is a failed discovery and
+// must not retire the known models; an empty array is an empty catalogue.
 func TestDiscoveryRequiresModelList(t *testing.T) {
 	t.Parallel()
 	for providerType, key := range map[string]string{
 		"generic-openai": "data", "anthropic": "data", "claude-subscription": "data", "github-copilot": "data", "commandcode": "data",
 		"ollama-local": "models", "codex-subscription": "models", "cloudflare-ai": "result",
 	} {
-		for body, wantErr := range map[string]bool{`{"error":{"message":"no"}}`: true, `{"` + key + `":[]}`: false, `{"` + key + `":null}`: false} {
+		for body, wantErr := range map[string]bool{`{"error":{"message":"no"}}`: true, `{"` + key + `":[]}`: false, `{"` + key + `":null}`: true} {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write([]byte(body))
 			}))

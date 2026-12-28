@@ -1572,14 +1572,19 @@ func (e discoveryStatusError) Error() string {
 var errNoCatalogue = errors.New("response has no model list")
 
 // requireCatalogue rejects a 2xx body without the model list itself, such as an
-// error object. Read as an empty catalogue it would retire every known model.
-// An empty or null list is still a valid answer.
+// error object, and a null list: a provider answering `{"data":null}` is a
+// malformed response, not an empty catalogue, and reading it as empty would
+// retire every known model. An empty array is a valid, empty answer.
 func requireCatalogue(body []byte, key string) error {
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(body, &object); err != nil {
 		return fmt.Errorf("decode model catalogue: %w", err)
 	}
-	if _, ok := object[key]; !ok {
+	raw, ok := object[key]
+	if !ok {
+		return errNoCatalogue
+	}
+	if string(bytes.TrimSpace(raw)) == "null" {
 		return errNoCatalogue
 	}
 	return nil

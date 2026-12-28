@@ -747,3 +747,103 @@ func TestRefreshSurvivesCallerCancellation(t *testing.T) {
 		t.Fatal("rotated credentials were lost when the caller disconnected")
 	}
 }
+
+// A rotation that lands at the edge of the exchange budget must still be
+// stored. The write has its own bounded context, so the spent exchange
+// deadline cannot discard the single-use rotated refresh token — on the
+// success path and on the PersistableRefreshError path alike.
+func TestRefreshPersistsRotationPastExchangeDeadline(t *testing.T) {
+	previous := refreshTimeout
+	refreshTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { refreshTimeout = previous })
+	for _, tc := range []struct {
+		name   string
+		rotate func() (TokenResponse, error)
+	}{
+		{name: "success", rotate: func() (TokenResponse, error) {
+			return TokenResponse{AccessToken: "new", RefreshToken: "rotated", ExpiresIn: 3600}, nil
+		}},
+		{name: "persistable error", rotate: func() (TokenResponse, error) {
+			return TokenResponse{}, &PersistableRefreshError{
+				Token: TokenResponse{AccessToken: "new", RefreshToken: "rotated", ExpiresIn: 3600},
+				Err:   errors.New("derived step unavailable"),
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := dbtest.Open(context.Background(), filepath.Join(t.TempDir(), "router.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			now := database.Now()
+			if _, err := db.SQL.Exec(`INSERT INTO namespaces(name,kind,entity_id) VALUES('oauth-provider','real','provider-1')`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.SQL.Exec(`INSERT INTO providers(id,name,type,base_url,enabled,protocols,created_at,updated_at) VALUES('provider-1','oauth-provider','github-copilot','https://provider.invalid',1,'["chat"]',?,?)`, now, now); err != nil {
+				t.Fatal(err)
+			}
+			st := newTestStore(t, db)
+			expired := time.Now().Add(-time.Minute)
+			if err := st.PutOAuthToken(context.Background(), TokenToStore(TokenRecord{ProviderID: "provider-1", AccessToken: "old", RefreshToken: "old-refresh", TokenType: "Bearer", ExpiresAt: &expired, AuthState: AuthConnected, CreatedAt: time.Now(), UpdatedAt: time.Now()})); err != nil {
+				t.Fatal(err)
+			}
+			manager := NewManager(store.New(db.SQL), time.Minute, nil)
+			// Rotate only once the exchange budget has already expired, as a
+			// provider that answers at the last moment would.
+			_, _ = manager.Current(context.Background(), database.LocalAccountID, "provider-1", func(ctx context.Context, _ TokenRecord) (TokenResponse, error) {
+				<-ctx.Done()
+				return tc.rotate()
+			})
+			stored := testToken(t, st, "provider-1")
+			if stored.AccessToken != "new" || stored.RefreshToken != "rotated" {
+				t.Fatalf("rotation past the exchange deadline was lost: access=%q refresh=%q", stored.AccessToken, stored.RefreshToken)
+			}
+		})
+	}
+}
+
+// The detached write still honours the generation guard: a rotation that lands
+// after the connection was replaced must not overwrite the new credentials.
+func TestRefreshPersistPastDeadlineRespectsGeneration(t *testing.T) {
+	previous := refreshTimeout
+	refreshTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { refreshTimeout = previous })
+	db, err := dbtest.Open(context.Background(), filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := database.Now()
+	if _, err := db.SQL.Exec(`INSERT INTO namespaces(name,kind,entity_id) VALUES('oauth-provider','real','provider-1')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SQL.Exec(`INSERT INTO providers(id,name,type,base_url,enabled,protocols,created_at,updated_at) VALUES('provider-1','oauth-provider','codex-subscription','https://provider.invalid',1,'["responses"]',?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	st := newTestStore(t, db)
+	expired := time.Now().Add(-time.Minute)
+	if err := st.PutOAuthToken(context.Background(), TokenToStore(TokenRecord{ProviderID: "provider-1", AccessToken: "old", RefreshToken: "old-refresh", TokenType: "Bearer", ExpiresAt: &expired, AuthState: AuthConnected, CreatedAt: time.Now(), UpdatedAt: time.Now()})); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(store.New(db.SQL), time.Minute, nil)
+	_, _ = manager.Current(context.Background(), database.LocalAccountID, "provider-1", func(ctx context.Context, _ TokenRecord) (TokenResponse, error) {
+		<-ctx.Done()
+		// The user reconnected while the exchange was outliving its budget.
+		generation, err := st.AdvanceOAuthGeneration(context.Background(), "provider-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.DeleteOAuthToken(context.Background(), "provider-1"); err != nil {
+			t.Fatal(err)
+		}
+		callback := TokenToStore(TokenRecord{ProviderID: "provider-1", AccessToken: "callback", RefreshToken: "callback-refresh", TokenType: "Bearer", AuthState: AuthConnected, CreatedAt: time.Now(), UpdatedAt: time.Now()})
+		if err := st.PutOAuthTokenIfGeneration(context.Background(), callback, generation); err != nil {
+			t.Fatal(err)
+		}
+		return TokenResponse{AccessToken: "late", RefreshToken: "late-refresh", ExpiresIn: 3600}, nil
+	})
+	if stored := testToken(t, st, "provider-1"); stored.AccessToken != "callback" || stored.RefreshToken != "callback-refresh" {
+		t.Fatalf("late rotation overwrote the new connection: access=%q refresh=%q", stored.AccessToken, stored.RefreshToken)
+	}
+}
