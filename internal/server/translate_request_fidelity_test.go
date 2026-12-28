@@ -215,3 +215,54 @@ func TestTranslatedChatStreamWithoutDoneCompletes(t *testing.T) {
 		t.Errorf("truncated stream error = %v, want %v", err, errUpstreamStreamEOF)
 	}
 }
+
+// A translated Messages stream ends with a single message_delta carrying the
+// provider's final usage. Chat upstreams report usage after finish_reason, so
+// an early frame would tell a strict Messages client the totals were zero.
+func TestTranslatedMessagesStreamSingleFinalDelta(t *testing.T) {
+	t.Parallel()
+	text := `data: {"id":"c","choices":[{"delta":{"content":"x"}}]}` + "\n\n"
+	finish := `data: {"id":"c","choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n\n"
+	trailing := `data: {"id":"c","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":70}}` + "\n\n"
+	cumulative := `data: {"id":"c","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":70}}` + "\n\n"
+	early := `data: {"id":"c","choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":10,"completion_tokens":1}}` + "\n\n"
+	for name, stream := range map[string]string{
+		"trailing":    text + finish + trailing + "data: [DONE]\n\n",
+		"cumulative":  text + cumulative + "data: [DONE]\n\n",
+		"early":       early + cumulative + "data: [DONE]\n\n",
+		"finish-only": text + finish + "data: [DONE]\n\n",
+	} {
+		rec := httptest.NewRecorder()
+		if err := translateSSE(rec, nil, bufio.NewReader(strings.NewReader(stream)), providers.ProtocolMessages, providers.ProtocolChat, "m", &usageCapture{}); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var deltas []map[string]any
+		stop := 0
+		for _, frame := range sseFrames(t, rec.Body.String()) {
+			if frame["type"] == "message_delta" {
+				deltas = append(deltas, frame)
+			}
+			if frame["type"] == "message_stop" {
+				stop++
+			}
+		}
+		if stop != 1 {
+			t.Errorf("%s: message_stop frames = %d, want 1", name, stop)
+		}
+		if len(deltas) != 1 {
+			t.Errorf("%s: message_delta frames = %d, want exactly 1: %v", name, len(deltas), deltas)
+			continue
+		}
+		if delta, _ := deltas[0]["delta"].(map[string]any); delta["stop_reason"] != "end_turn" {
+			t.Errorf("%s: message_delta stop_reason = %v, want end_turn", name, delta["stop_reason"])
+		}
+		wantOut, wantIn := float64(0), float64(0)
+		if name != "finish-only" {
+			wantIn, wantOut = 10, 70
+		}
+		usage, _ := deltas[0]["usage"].(map[string]any)
+		if usage["input_tokens"] != wantIn || usage["output_tokens"] != wantOut {
+			t.Errorf("%s: message_delta usage = %v, want input=%v output=%v", name, usage, wantIn, wantOut)
+		}
+	}
+}

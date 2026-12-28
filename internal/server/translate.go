@@ -2376,7 +2376,12 @@ func writeTranslatedEvent(w io.Writer, incoming providers.Protocol, state *strea
 				state.messagesToolsWritten = true
 			}
 			state.messagesFinish = normalizeAnthropicFinish(delta.Finish)
-			writeMessagesDelta(w, state)
+			// Defer the single final message_delta to stream end so it carries the
+			// provider's final usage. Chat upstreams report usage after (or on)
+			// the finish chunk, and writing it here would emit an early frame
+			// with zero or partial usage that a strict Messages client reads as
+			// the total.
+			state.messagesUsagePending = true
 		case "error":
 			return errors.New("upstream stream reported failure")
 		}
